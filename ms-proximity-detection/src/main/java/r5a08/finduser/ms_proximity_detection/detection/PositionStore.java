@@ -9,7 +9,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * Mémoire des dernières positions connues, une par utilisateur.
- * Les données sont perdues au redémarrage du service (limite à citer dans le README).
+ * Les données sont perdues au redémarrage du service.
  */
 @Component
 public class PositionStore {
