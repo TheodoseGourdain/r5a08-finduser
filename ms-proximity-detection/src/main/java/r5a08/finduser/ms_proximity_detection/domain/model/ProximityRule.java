@@ -23,4 +23,12 @@ public record ProximityRule(String otherUserId, Double threshold) {
     public boolean hasThreshold() {
         return threshold != null;
     }
+
+    /**
+     * Vrai si la distance donnée viole la règle : strictement inférieure au seuil.
+     * Une règle sans seuil n'est jamais violée (elle ne peut pas être vérifiée).
+     */
+    public boolean isViolatedAt(double distance) {
+        return hasThreshold() && distance < threshold;
+    }
 }
