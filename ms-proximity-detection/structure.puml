@@ -1,0 +1,82 @@
+@startuml "MS-ProximityDetection (avant TP4)"
+skinparam classAttributeIconSize 0
+skinparam Shadowing true
+
+package "detection" #LightCyan {
+
+    class Position <<record>> #LightGreen {
+        -latitude : double
+        -longitude : double
+        -timestamp : Instant
+    }
+
+    class DistanceCalculator <<component>> #LightBlue
+
+    class PositionStore <<component>> #LightBlue
+
+    class ProximityDetectionService <<service>> #LightPink
+}
+
+package "event" #LightSeaGreen {
+
+    class ProximityViolationEvent <<record>> #LightGreen {
+        -userId : String
+        -otherUserId : String
+        -distance : long
+        -threshold : double
+        -timestamp : String
+    }
+
+    class LocationUpdatedEvent <<record>> #LightGreen {
+        -userId : String
+        -latitude : double
+        -longitude : double
+        -timestamp : String
+    }
+
+    interface ViolationEventPublisher #LightGoldenRodYellow
+
+    class KafkaViolationEventPublisher <<component>> #LightBlue implements ViolationEventPublisher
+}
+
+package "listener" #LightGrey {
+
+    class LocationEventListener <<component>> <<KafkaListener>> #LightSteelBlue
+}
+
+package "rules" #LightSkyBlue {
+
+    class ProximityRulesService <<service>> #LightPink
+}
+
+class Kafka
+class Redis
+class Jackson
+
+hide Kafka circle
+hide Redis circle
+hide Jackson circle
+hide members
+show <<record>> members
+
+
+DistanceCalculator ..> Position
+PositionStore ..> Position
+ProximityDetectionService --> PositionStore
+ProximityDetectionService --> DistanceCalculator
+ProximityDetectionService --> ViolationEventPublisher
+ProximityDetectionService --> ProximityRulesService
+ProximityDetectionService ..> ProximityViolationEvent
+
+LocationUpdatedEvent ..> Position
+ViolationEventPublisher ..> ProximityViolationEvent
+
+LocationEventListener --> ProximityDetectionService
+LocationEventListener ..> LocationUpdatedEvent
+
+KafkaViolationEventPublisher --> Kafka
+ProximityRulesService --> Redis
+LocationEventListener --> Jackson
+KafkaViolationEventPublisher --> Jackson
+
+@enduml
