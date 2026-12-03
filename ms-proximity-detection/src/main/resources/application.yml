@@ -17,6 +17,7 @@ spring:
       port: ${REDIS_PORT:6379}
 
 app:
+  position-store: ${POSITION_STORE:redis}   # redis (par défaut) ou memory
   kafka:
     topics:
       location-updated: user.location.updated
