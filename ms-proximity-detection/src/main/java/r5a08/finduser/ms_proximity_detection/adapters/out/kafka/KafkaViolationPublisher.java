@@ -1,4 +1,4 @@
-package r5a08.finduser.ms_proximity_detection.event;
+package r5a08.finduser.ms_proximity_detection.adapters.out.kafka;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -6,36 +6,35 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
+import r5a08.finduser.ms_proximity_detection.domain.model.Violation;
+import r5a08.finduser.ms_proximity_detection.domain.port.out.ViolationPublisher;
 import tools.jackson.databind.json.JsonMapper;
 
-/**
- * Implémentation Kafka de ViolationEventPublisher.
- * Même principe que KafkaLocationEventPublisher dans MS-Location : JSON produit avec Jackson,
- * envoyé sous forme de chaîne, userId comme clé.
- */
+/** Publie les violations au format Kafka attendu par MS-Notification. */
 @Component
-public class KafkaViolationEventPublisher implements ViolationEventPublisher {
+public class KafkaViolationPublisher implements ViolationPublisher {
 
-    private static final Logger log = LoggerFactory.getLogger(KafkaViolationEventPublisher.class);
+    private static final Logger log = LoggerFactory.getLogger(KafkaViolationPublisher.class);
 
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final JsonMapper jsonMapper;
     private final String topic;
 
-    public KafkaViolationEventPublisher(KafkaTemplate<String, String> kafkaTemplate,
-                                        JsonMapper jsonMapper,
-                                        @Value("${app.kafka.topics.proximity-violation}") String topic) {
+    public KafkaViolationPublisher(KafkaTemplate<String, String> kafkaTemplate,
+                                   JsonMapper jsonMapper,
+                                   @Value("${app.kafka.topics.proximity-violation}") String topic) {
         this.kafkaTemplate = kafkaTemplate;
         this.jsonMapper = jsonMapper;
         this.topic = topic;
     }
 
     @Override
-    public void publishViolation(ProximityViolationEvent event) {
+    public void publish(Violation violation) {
         try {
-            String json = jsonMapper.writeValueAsString(event);
+            ProximityViolationMessage message = ProximityViolationMessage.fromDomain(violation);
+            String json = jsonMapper.writeValueAsString(message);
 
-            kafkaTemplate.send(topic, event.userId(), json)
+            kafkaTemplate.send(topic, message.userId(), json)
                     .whenComplete((result, ex) -> {
                         if (ex != null) {
                             log.error("Échec de publication de {} sur {}", json, topic, ex);
@@ -46,7 +45,7 @@ public class KafkaViolationEventPublisher implements ViolationEventPublisher {
                         }
                     });
         } catch (Exception ex) {
-            log.error("Impossible de publier la violation {} / {}", event.userId(), event.otherUserId(), ex);
+            log.error("Impossible de publier la violation {} / {}", violation.userId(), violation.otherUserId(), ex);
         }
     }
 }
