@@ -1,11 +1,13 @@
 # R5.A.08 - Qualité de développement
-# TP3 - Architecture orientée événements avec Kafka
+# TP4 - Architecture hexagonale
 
 Théodose GOURDAIN et Clovis SANCEO 3A2
 
 Backend composé de deux microservices Spring Boot, chacun avec sa propre base PostgreSQL (Database per Service), derrière une API Gateway. MS-Location vérifie l'existence des utilisateurs auprès de MS-User par un appel gRPC interne, qui ne passe jamais par la Gateway.
 
 A cela s'ajoute une détection en temps quasi réel des violations de proximité entre utilisateurs devant rester éloignés. MS-Location publie chaque nouvelle position dans Kafka, MS-Proximity-Detection la compare aux règles stockées dans Redis et publie les violations, puis MS-Notification envoie un email à l'administrateur.
+
+MS-Proximity-Detection a été restructuré en architecture hexagonale (*Ports & Adapters*), sans changer son comportement visible : mêmes topics, mêmes JSON, mêmes clés Redis, même email. Voir la section [Architecture hexagonale de MS-Proximity-Detection](#architecture-hexagonale-de-ms-proximity-detection-tp4). Les réponses aux questions sur la vidéo et le diagnostic de la Partie 2 sont dans [`REPONSES.md`](REPONSES.md).
 
 ## GitHub
 
@@ -26,7 +28,7 @@ Les nouveaux services ne se connaissent pas entre eux : chacun ne connaît que l
 | `location-db` | PostgreSQL de MS-Location | 5432 | non |
 | `kafka` | Broker Kafka (mode KRaft, sans Zookeeper) | 9092 (conteneurs), 29092 (hôte) | 29092 (outils de développement) |
 | `kafka-init` | Crée les deux topics au démarrage, puis s'arrête | — | non |
-| `redis` | Stockage des règles de proximité | 6379 | non |
+| `redis` | Stockage des règles de proximité et des dernières positions connues | 6379 | non |
 | `mailpit` | Serveur SMTP de test avec interface web | 1025 (SMTP), 8025 (web) | oui (consultation des emails) |
 
 L'API reste accessible uniquement par la Gateway. Les ports 29092 (Kafka) et 8025/1025 (Mailpit) sont publiés pour le développement et les tests.
@@ -179,10 +181,12 @@ Microservice sans route HTTP. Il consomme `user.location.updated` (groupe `ms-pr
 
 ### Traitement d'une position
 
-1. **Mémoriser** la position comme dernière position connue de l'utilisateur (`ConcurrentHashMap` en mémoire), **sauf si elle est plus ancienne** que celle déjà connue : une position périmée ou en double est ignorée.
+1. **Mémoriser** la position comme dernière position connue de l'utilisateur (dans Redis), **sauf si elle est plus ancienne** que celle déjà connue : une position périmée ou en double est ignorée.
 2. **Lire dans Redis** les utilisateurs dont celui-ci doit rester éloigné (`restricted:users:{userId}`).
-3. Pour chacun d'eux dont la position est connue, **lire le seuil** (`restricted:threshold:{userId}:{otherUserId}`) et **calculer la distance** avec la formule de **Haversine** (distance à vol d'oiseau à la surface de la Terre, rayon moyen de 6 371 km).
-4. Si `distance < seuil`, **publier une violation**. La distance est arrondie au mètre, et le `timestamp` est l'instant de la détection.
+3. Pour chacun d'eux dont la position est connue, **lire le seuil** (`restricted:threshold:{userId}:{otherUserId}`) et **calculer la distance** avec la formule de **Haversine** (distance à vol d'oiseau à la surface de la Terre, rayon moyen de 6 371 km). Une règle sans seuil est ignorée.
+4. Si `distance < seuil` (strictement), **publier une violation**. Dans le JSON publié, la distance est arrondie au mètre, et le `timestamp` est l'instant de la détection, à la seconde.
+
+L'organisation du code en architecture hexagonale est décrite dans la section [Architecture hexagonale de MS-Proximity-Detection](#architecture-hexagonale-de-ms-proximity-detection-tp4).
 
 ---
 
@@ -234,6 +238,7 @@ Les deux topics ont une partition et un facteur de réplication de 1 (un seul br
 |---|---|---|
 | `restricted:users:{userId}` | Set | Utilisateurs dont `userId` doit rester éloigné |
 | `restricted:threshold:{userId}:{otherUserId}` | String | Distance minimale à respecter, en mètres |
+| `position:last:{userId}` | Hash (`latitude`, `longitude`, `timestamp`) | Dernière position connue de l'utilisateur |
 
 Chaque règle est enregistrée **dans les deux sens** : une règle n'est vérifiée que lorsque l'utilisateur qui se déplace la possède. Si seul `restricted:users:1` contenait `2`, un déplacement de l'utilisateur 2 vers l'utilisateur 1 ne serait pas détecté.
 
@@ -246,7 +251,7 @@ SET restricted:threshold:1:2 100
 SET restricted:threshold:2:1 100
 ```
 
-Redis et Kafka ont des rôles distincts : Kafka transporte les événements, qui sont immuables, et Redis stocke les règles métier, qui peuvent changer à tout moment sans redéployer de service.
+Redis et Kafka ont des rôles distincts : Kafka transporte les événements, qui sont immuables, et Redis stocke les règles métier, qui peuvent changer à tout moment sans redéployer de service, ainsi que l'état de MS-Proximity-Detection (les dernières positions), qui survit ainsi à un redémarrage.
 
 ## Communication gRPC
 
@@ -326,11 +331,144 @@ La Gateway met à disposition un Swagger UI de Open API pour les deux APIs : `ht
 | ms-location | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` |
 | ms-proximity-detection | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` |
 | ms-proximity-detection | `REDIS_HOST` / `REDIS_PORT` | `redis` / `6379` |
+| ms-proximity-detection | `POSITION_STORE` (facultative) | `redis` par défaut, `memory` pour revenir au stockage en mémoire |
 | ms-notification | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` |
 | ms-notification | `MAIL_HOST` / `MAIL_PORT` | `mailpit` / `1025` |
 | ms-notification | `ADMIN_EMAIL` | `admin@example.com` |
 
 Hors Docker, chaque application utilise des valeurs par défaut pointant vers `localhost` (Kafka sur `localhost:9092`).
+
+## Architecture hexagonale de MS-Proximity-Detection
+
+Le domaine (le métier) est au centre et ne dépend d'aucun framework. Il définit ses besoins sous forme d'**interfaces** (les ports), et les technologies (Kafka, Redis) sont branchées autour, dans des **adaptateurs** qui implémentent ces ports. Toutes les dépendances de code pointent vers le domaine.
+
+### Schéma de l'hexagone
+
+```mermaid
+flowchart LR
+    KIN[["Kafka<br/>user.location.updated"]]
+    KOUT[["Kafka<br/>proximity.violation.detected"]]
+    RDS[("Redis")]
+
+    subgraph IN["Adaptateurs primaires (adapters.in)"]
+        LUL["LocationUpdatedListener<br/>+ LocationUpdatedMessage (DTO)"]
+    end
+
+    subgraph DOMAIN["Domaine (Java pur)"]
+        UC{{"port primaire<br/>DetectProximityUseCase"}}
+        PD["ProximityDetector<br/>(domain.service)"]
+        MOD["Position · ProximityRule · Violation<br/>(domain.model)"]
+        PR{{"port secondaire<br/>ProximityRules"}}
+        PS{{"port secondaire<br/>PositionStore"}}
+        VP{{"port secondaire<br/>ViolationPublisher"}}
+    end
+
+    subgraph OUT["Adaptateurs secondaires (adapters.out)"]
+        RPR["RedisProximityRules"]
+        RPS["RedisPositionStore<br/>(par défaut)"]
+        IPS["InMemoryPositionStore<br/>(POSITION_STORE=memory)"]
+        KVP["KafkaViolationPublisher<br/>+ ProximityViolationMessage (DTO)"]
+    end
+
+    KIN --> LUL
+    LUL -->|appelle| UC
+    PD -.->|implémente| UC
+    PD --> MOD
+    PD -->|utilise| PR
+    PD -->|utilise| PS
+    PD -->|utilise| VP
+    RPR -.->|implémente| PR
+    RPS -.->|implémente| PS
+    IPS -.->|implémente| PS
+    KVP -.->|implémente| VP
+    RPR --> RDS
+    RPS --> RDS
+    KVP --> KOUT
+```
+
+`config.DomainConfig` assemble l'ensemble : il crée `ProximityDetector` (qui n'a aucune annotation Spring) en lui passant les adaptateurs actifs et une `Clock`.
+
+### Organisation des packages
+
+```
+r5a08.finduser.ms_proximity_detection
+  MsProximityDetectionApplication
+  domain
+    model        Position, ProximityRule, Violation
+    service      ProximityDetector
+    port
+      in         DetectProximityUseCase
+      out        ProximityRules, PositionStore, ViolationPublisher
+  adapters
+    in
+      kafka      LocationUpdatedListener, LocationUpdatedMessage
+    out
+      redis      RedisProximityRules, RedisPositionStore
+      memory     InMemoryPositionStore
+      kafka      KafkaViolationPublisher, ProximityViolationMessage
+  config         DomainConfig
+```
+
+| Élément | Rôle |
+|---|---|
+| `DetectProximityUseCase` | Port primaire : `onPositionUpdated(Position)`, ce que l'extérieur peut demander au domaine |
+| `ProximityRules` | Port secondaire : `rulesFor(userId)` renvoie les règles d'éloignement (liste vide si aucune, seuil `null` s'il est absent ou invalide) |
+| `PositionStore` | Port secondaire : `save(position)` et `lastKnown(userId)`, simple stockage sans règle métier |
+| `ViolationPublisher` | Port secondaire : `publish(violation)`, sans exception en cas d'échec (l'adaptateur journalise) |
+| `ProximityDetector` | Implémente le port primaire et contient l'algorithme ; ne dépend que du modèle, des ports et de `java.time.Clock` |
+| `Position` | Record validé (utilisateur, coordonnées dans les bornes GPS, instant) ; porte `distanceTo()` (Haversine) et `isNewerThan()` |
+| `ProximityRule` | Record (autre utilisateur, seuil éventuellement absent) ; porte `isViolatedAt(distance)` |
+| `Violation` | Record (deux utilisateurs, distance précise, seuil, instant de détection) |
+
+### Comparaison avant / après
+
+Le diagnostic complet de la Partie 2 (graphe des dépendances, relevé des imports, emplacement des règles) est dans [`REPONSES.md`](REPONSES.md).
+
+**Avant.** Sur les quatre classes contenant des règles métier, trois dépendaient de Spring par une annotation (`@Service`, `@Component`), et une (`ProximityRulesService`) mélangeait règles métier et accès Redis. Le service de détection semblait ne dépendre que de `@Service`, mais il dépendait de Redis de façon transitive, à travers la classe concrète `ProximityRulesService`. Son algorithme n'était donc pas testable sans démarrer Spring et Redis, ou sans simuler `StringRedisTemplate` avec Mockito. Les règles testables (Haversine, position périmée, validation) l'étaient par hasard, et étaient mal placées : la règle « position périmée » était cachée dans la classe de stockage.
+
+| Règle métier | Avant | Après |
+|---|---|---|
+| Violation si `distance < seuil` | `ProximityDetectionService` (`@Service`, dépend de Redis) | `ProximityRule.isViolatedAt()` |
+| Position de l'autre utilisateur inconnue → pas de vérification | `ProximityDetectionService` | `ProximityDetector` |
+| Règle sans seuil ignorée | partagée entre `ProximityRulesService` (Redis) et le service | `ProximityDetector`, via `ProximityRule.hasThreshold()` |
+| Position plus ancienne ou doublon ignoré | `PositionStore.updateIfNewer()` (classe de stockage) | `ProximityDetector` + `Position.isNewerThan()` ; le stockage ne fait plus que `save` / `lastKnown` |
+| Calcul de distance (Haversine) | `DistanceCalculator` (`@Component`) | `Position.distanceTo()` |
+| Horodatage de la violation | `Instant.now()`, non testable | `Instant.now(clock)`, `Clock` injectée (fixe dans les tests) |
+| Arrondi au mètre, heure à la seconde | dans le service (règle de format mêlée au métier) | dans l'adaptateur Kafka sortant (contrainte du format JSON) |
+| Validation de la position | `LocationUpdatedEvent.toPosition()` (DTO) | constructeur compact de `Position` ; l'adaptateur convertit le DTO |
+
+| Critère | Avant | Après |
+|---|---|---|
+| Imports de frameworks dans les classes métier | `org.springframework` dans 4 classes | aucun (vérifié par ArchUnit) |
+| Dépendance du métier envers Redis | transitive, via une classe concrète | aucune : le domaine ne connaît que l'interface `ProximityRules` |
+| Ports secondaires | un seul (`ViolationEventPublisher`) | trois (`ProximityRules`, `PositionStore`, `ViolationPublisher`) |
+| Tester l'algorithme de détection | impossible sans Spring et Redis, ou sans mock d'une classe technique | 19 tests unitaires avec des *fakes*, en moins de 0,15 s |
+| Changer de stockage des positions | modifier une classe utilisée directement par le service | ajouter un adaptateur, choisi par configuration (Partie 6) |
+
+### Choix de conception
+
+- **Le `userId` fait partie de `Position`.** Le port primaire reçoit une position seule, qui doit donc désigner son utilisateur.
+- **Le seuil d'une règle peut être absent** (`Double threshold` nullable). C'est le domaine qui écarte une règle sans seuil, et non l'adaptateur Redis : la règle métier reste dans l'hexagone, et elle est testable.
+- **Une `Clock` injectée** rend l'heure de détection vérifiable dans les tests. Ce n'est pas un port : c'est une abstraction du JDK, pas un besoin métier (pas de sur-ingénierie).
+- **Les DTO restent distincts des objets du domaine** (`LocationUpdatedMessage` / `Position`, `ProximityViolationMessage` / `Violation`), même s'ils se ressemblent : les JSON sont un contrat avec les autres microservices, alors que le modèle du domaine reste libre d'évoluer.
+- **Aucun log dans le domaine.** Les adaptateurs journalisent ce qui entre (positions reçues, messages invalides) et ce qui sort (violations publiées, échecs).
+- **Jackson 3** : Spring Boot 4 utilise le package `tools.jackson`, et non plus `com.fasterxml.jackson`. La règle ArchUnit du sujet a été complétée en conséquence, sinon elle laisserait passer Jackson dans le domaine.
+
+### Évolution : les positions dans Redis
+
+**Évolution choisie** : remplacement d'un adaptateur secondaire. Les dernières positions connues sont stockées dans Redis (`RedisPositionStore`) au lieu de la mémoire (`InMemoryPositionStore`). Elles survivent ainsi à un redémarrage de MS-Proximity-Detection, et pourraient être partagées entre plusieurs instances. C'était une limite identifiée dans la version précédente.
+
+- **Stockage** : un hash Redis par utilisateur, `position:last:{userId}`, avec les champs `latitude`, `longitude` et `timestamp` (ISO 8601, UTC), écrits en une seule commande. Lisible directement avec `redis-cli HGETALL position:last:1`. Une donnée illisible est traitée comme une position inconnue, avec un avertissement.
+- **Choix de l'adaptateur par configuration** : `@ConditionalOnProperty` sur la propriété `app.position-store`. `RedisPositionStore` est actif par défaut, `InMemoryPositionStore` avec `POSITION_STORE=memory`. On change de stockage sans recompiler.
+- **Ce qui n'a pas changé** : le domaine, les ports, et même `DomainConfig`, qui demande un `PositionStore` sans savoir lequel il reçoit.
+
+**Démonstration** : position de l'utilisateur 1, puis `docker compose restart ms-proximity-detection`, puis position de l'utilisateur 2 à 33 m.
+
+| Stockage | Après le redémarrage | Résultat |
+|---|---|---|
+| `redis` (par défaut) | la position de l'utilisateur 1 est retrouvée dans Redis | violation détectée, email reçu |
+| `memory` (`POSITION_STORE=memory`) | la position de l'utilisateur 1 est perdue | aucune violation |
+
 
 ## Tests
 
@@ -385,6 +523,61 @@ Résultat : `exists: true`, avec l'identifiant, le nom et le prénom.
 
 ![Mailpit — email de violation](captures/mail-violation.png)
 
+### 5. Tests unitaires du domaine
+
+Depuis `ms-proximity-detection` : `./mvnw test`, **23 tests au vert**.
+
+Les tests du domaine n'utilisent ni Spring, ni Mockito, ni conteneur : les trois ports secondaires sont remplacés par des *fakes* écrits à la main (`domain/fakes`), et l'horloge par `Clock.fixed(...)`. Un *fake* se comporte comme la vraie implémentation (une `HashMap`, une liste des violations publiées) : les tests vérifient le résultat, pas la façon dont les ports sont appelés.
+
+| Classe de test | Tests | Ce qui est vérifié |
+|---|---|---|
+| `ProximityDetectorTest` | 9 | les cinq cas du sujet (violation sous le seuil, pas de violation au-dessus, position de l'autre inconnue, règle sans seuil, position plus ancienne), plus le doublon, l'enregistrement d'une position récente, l'utilisateur sans règle et plusieurs règles dont une seule violée |
+| `PositionTest` | 5 | distances connues (33 m, 1 868 m), symétrie, récence stricte, validation |
+| `ProximityRuleTest` | 5 | comparaison au seuil, dont exactement 100 m pour un seuil de 100 m (pas de violation), règle sans seuil |
+| `HexagonalArchitectureTest` (ArchUnit) | 3 | voir ci-dessous |
+| `MsProximityDetectionApplicationTests` | 1 | `@SpringBootTest` : l'assemblage Spring démarre |
+
+**Durée, comparée à un `@SpringBootTest`** (Kafka et Redis non lancés) :
+
+| Tests | Nombre | Durée | Dépendances |
+|---|---|---|---|
+| Domaine (`PositionTest`, `ProximityRuleTest`, `ProximityDetectorTest`) | 19 | entre 0,07 et 0,14 s | aucune |
+| `@SpringBootTest` (`contextLoads`) | 1 | 3,2 s, dont 2,2 s de démarrage de Spring | Spring, connexion à Kafka et Redis |
+
+Le `@SpringBootTest` est 25 à 50 fois plus lent, et il passe **sans rien vérifier** : pendant son exécution, le consommateur Kafka ne trouve pas de broker et réessaie en boucle, sans faire échouer le test. Son comportement dépend aussi de ce qui tourne sur la machine. Sans l'architecture hexagonale, tester l'algorithme de détection aurait demandé ce type de test, avec un Kafka et un Redis réels.
+
+### 6. Tests d'architecture (ArchUnit)
+
+| Règle | Rôle |
+|---|---|
+| `le_domaine_ne_depend_d_aucun_framework_ni_adaptateur` | aucune classe de `domain` ne dépend de `org.springframework`, `org.apache.kafka`, Jackson (`com.fasterxml.jackson` et `tools.jackson`), `adapters` ou `config` |
+| `les_adaptateurs_entrants_n_utilisent_pas_les_sortants` | `adapters.in` ne dépend pas de `adapters.out` : tout passe par le domaine |
+| `les_ports_sont_des_interfaces` (règle ajoutée) | toutes les classes de `domain.port` sont des interfaces |
+
+Pour vérifier que les règles protègent réellement l'architecture, `@Service` a été ajouté temporairement sur `ProximityDetector` : le test échoue en désignant la classe fautive. L'annotation a ensuite été retirée.
+
+**Capture 6 — ArchUnit : échec après l'ajout de `@Service` dans le domaine**
+
+![ArchUnit — échec avec @Service](captures/capture-test-failure.png)
+
+### 7. Non-régression de bout en bout
+
+La chaîne complète de la version précédente, relancée avec Docker Compose après la restructuration.
+
+| # | Test | Attendu | Obtenu |
+|---|---|---|---|
+| 1 | Position de l'utilisateur 1 | 201, pas de violation | conforme |
+| 2 | Utilisateur 2 à 33 m | 201, violation publiée, email reçu | conforme |
+| 3 | Format du JSON sur `proximity.violation.detected` | identique à précédemment (distance entière, heure à la seconde) | conforme |
+| 4 | Utilisateur 2 à 1,9 km | 201, aucun email | conforme |
+| 5 | Position plus ancienne que la dernière connue | 201, ignorée par la détection, aucun email | conforme |
+| 6 | Utilisateur 999 | 404, aucun événement | conforme |
+| 7 | Message invalide envoyé dans Kafka | ignoré, le service continue | conforme |
+
+**Capture 7 — Mailpit : email de violation après la restructuration**
+
+![Mailpit — email de violation](captures/mail-violation-restructuration.png)
+
 
 ## Points de vigilance et discussion
 
@@ -395,6 +588,11 @@ Si un champ est ajouté à UserReply sans régénérer les stubs de MS-Location,
 ### Limites de l'architecture événementielle
 
 - **Position enregistrée sans événement.** Si Kafka est indisponible, la localisation est enregistrée en base, mais son événement est perdu, et MS-Proximity-Detection ne la voit jamais. La solution classique est le pattern *Transactional Outbox* : enregistrer l'événement dans une table de la même base, dans la même transaction que la localisation, puis le publier par un processus séparé.
-- **État en mémoire.** MS-Proximity-Detection garde les dernières positions en mémoire. Après un redémarrage, il ne connaît plus aucune position jusqu'au prochain déplacement de chaque utilisateur. On pourrait stocker ces positions dans Redis, ou relire le topic depuis le début au démarrage.
 - **Notifications répétées.** Tant que deux utilisateurs restent proches, chaque nouvelle position déclenche une violation, donc un email. Un mécanisme simple serait de ne pas republier la même violation pendant quelques minutes (par exemple avec une clé Redis à durée de vie limitée).
 - **Sécurité.** Kafka fonctionne en `PLAINTEXT` : n'importe quel processus du réseau `backend` peut produire ou consommer sur les topics. L'authentification (SASL, mTLS) et les ACL par topic relèvent du CM Sécurité des architectures.
+
+### Architecture hexagonale
+
+- **Un hexagone par microservice.** L'architecture hexagonale organise l'intérieur de MS-Proximity-Detection. Elle ne remplace ni l'architecture microservices ni l'architecture événementielle précédemment : elle s'y ajoute. Les autres microservices n'ont pas été restructurés.
+- **Lecture puis écriture non atomiques.** Dans la version précédente, la vérification « position plus récente » et l'enregistrement se faisaient en une seule opération (`ConcurrentHashMap.compute`). Désormais, le domaine lit la dernière position (`lastKnown`), puis enregistre (`save`). Ce n'est pas un problème ici : le topic n'a qu'une partition, et le consommateur traite les messages un par un. Avec plusieurs instances ou partitions, il faudrait une opération atomique côté stockage (par exemple un script Lua dans Redis).
+- **Les positions dans Redis n'expirent pas.** La dernière position d'un utilisateur qui ne bouge plus reste indéfiniment. Une durée de vie (`EXPIRE`) éviterait de comparer une position récente à une position vieille de plusieurs jours.
