@@ -126,3 +126,31 @@ Codes observés, dans l’ordre : **401**, **200**, **403**, **403**, **201**. L
 `401` signifie qu’il manque une authentification valide (jeton absent, invalide ou expiré). `403` signifie ici que le jeton est valide mais que les droits sont insuffisants. La règle finale `denyAll()` refuse les routes qui n’ont pas été explicitement autorisées, même à un utilisateur authentifié ; `authenticated()` laisserait passer toutes ces routes.
 
 Vérifications complémentaires directement depuis la gateway : `GET /api/users/2` avec le jeton Bob → **200**, `GET /api/other` avec le jeton Bob → **403**, `GET /actuator/health` sans jeton → **200**.
+
+## Partie 5 — Autorisation par ressource dans location-service
+
+### Exercice 6
+
+`location-service` valide lui-même le JWT et exige le rôle `user` sur `/api/locations/**`. Le nom de l'utilisateur provient du claim `preferred_username` du jeton, pas du paramètre `username` ni du corps JSON. Un utilisateur ordinaire ne voit que ses propres positions ; le rôle `admin` peut consulter toutes les positions ou les filtrer par `?username=...`, et accéder aux positions des autres par identifiant.
+
+Avec `$BOB_TOKEN` et `$ALICE_TOKEN` obtenus comme en partie 3 :
+
+```bash
+curl -i http://localhost:8080/api/locations
+curl -i -H "Authorization: Bearer $BOB_TOKEN" \
+  'http://localhost:8080/api/locations?username=alice'
+curl -i -H "Authorization: Bearer $BOB_TOKEN" \
+  http://localhost:8080/api/locations/1
+curl -i -X DELETE -H "Authorization: Bearer $BOB_TOKEN" \
+  http://localhost:8080/api/locations/1
+curl -i -X POST -H "Authorization: Bearer $BOB_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"latitude":47.66,"longitude":-2.76,"username":"alice"}' \
+  http://localhost:8080/api/locations
+curl -i -H "Authorization: Bearer $ALICE_TOKEN" \
+  http://localhost:8080/api/locations
+```
+
+Codes observés, dans l'ordre : **401**, **200** (uniquement les positions de Bob, malgré `username=alice`), **403**, **403**, **201** (réponse avec `username` égal à `bob`), **200** (les quatre positions initiales). Bob reçoit aussi **404** pour un identifiant inexistant ; Alice reçoit **200** en consultant la position 3 de Bob et **204** en supprimant la position temporaire créée pendant le test. Les positions initiales ont été conservées.
+
+Faire confiance à `username` fourni par le client permettrait de consulter ou d'enregistrer des positions au nom d'autrui en modifiant simplement la requête. L'identité doit provenir du jeton vérifié, et les autorisations doivent être contrôlées pour chaque ressource : sinon il s'agit d'un **Broken Access Control** (OWASP).

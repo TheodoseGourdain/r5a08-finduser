@@ -5,6 +5,7 @@ import java.util.List;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -27,32 +28,51 @@ public class LocationController {
         this.locations = locations;
     }
 
-    /** Toutes les positions, ou celles d'un utilisateur (?username=bob). */
+    /** Un utilisateur ne voit que ses positions ; un admin peut filtrer par username. */
     @GetMapping
-    public List<Location> getAll(@RequestParam(required = false) String username) {
-        return username == null ? locations.findAll()
-                                : locations.findByUsername(username);
+    public List<Location> getAll(@RequestParam(required = false) String username, Authentication auth) {
+        if (!isAdmin(auth)) {
+            return locations.findByUsername(auth.getName());
+        }
+        return username == null ? locations.findAll() : locations.findByUsername(username);
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<Location> getById(@PathVariable Long id) {
-        return ResponseEntity.of(locations.findById(id));
+    public ResponseEntity<Location> getById(@PathVariable Long id, Authentication auth) {
+        var location = locations.findById(id);
+        if (location.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!isAdmin(auth) && !location.get().getUsername().equals(auth.getName())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        return ResponseEntity.ok(location.get());
     }
 
-    /** Le corps de la requete indique a qui appartient la position. */
+    /** Le propriétaire vient du jeton, jamais du corps de la requête. */
     @PostMapping
-    public ResponseEntity<Location> create(@RequestBody Location location) {
+    public ResponseEntity<Location> create(@RequestBody Location location, Authentication auth) {
         location.setId(null);
+        location.setUsername(auth.getName());
         location.setRecordedAt(Instant.now());
         return new ResponseEntity<>(locations.save(location), HttpStatus.CREATED);
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Void> delete(@PathVariable Long id) {
-        if (!locations.existsById(id)) {
+    public ResponseEntity<Void> delete(@PathVariable Long id, Authentication auth) {
+        var location = locations.findById(id);
+        if (location.isEmpty()) {
             return ResponseEntity.notFound().build();
+        }
+        if (!isAdmin(auth) && !location.get().getUsername().equals(auth.getName())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
         locations.deleteById(id);
         return ResponseEntity.noContent().build();
+    }
+
+    private boolean isAdmin(Authentication auth) {
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> a.getAuthority().equals("ROLE_admin"));
     }
 }

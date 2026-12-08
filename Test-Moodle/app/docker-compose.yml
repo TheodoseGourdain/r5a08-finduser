@@ -45,6 +45,8 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://location-db:5432/locations
       POSTGRES_USER: locations
       POSTGRES_PASSWORD: ${LOCATION_DB_PASSWORD}
+      JWT_ISSUER_URI: http://localhost:8180/realms/ms-user-location
+      JWT_JWK_SET_URI: http://keycloak:8080/realms/ms-user-location/protocol/openid-connect/certs
     depends_on:
       location-db:
         condition: service_healthy
