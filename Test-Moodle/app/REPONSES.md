@@ -154,3 +154,43 @@ curl -i -H "Authorization: Bearer $ALICE_TOKEN" \
 Codes observés, dans l'ordre : **401**, **200** (uniquement les positions de Bob, malgré `username=alice`), **403**, **403**, **201** (réponse avec `username` égal à `bob`), **200** (les quatre positions initiales). Bob reçoit aussi **404** pour un identifiant inexistant ; Alice reçoit **200** en consultant la position 3 de Bob et **204** en supprimant la position temporaire créée pendant le test. Les positions initiales ont été conservées.
 
 Faire confiance à `username` fourni par le client permettrait de consulter ou d'enregistrer des positions au nom d'autrui en modifiant simplement la requête. L'identité doit provenir du jeton vérifié, et les autorisations doivent être contrôlées pour chaque ressource : sinon il s'agit d'un **Broken Access Control** (OWASP).
+
+## Partie 6 — Exporter le realm Keycloak
+
+### Export et livrable
+
+Le fichier `keycloak/ms-user-location-realm.json` contient le realm `ms-user-location`, ses rôles, le client confidentiel `tp5-client` et les trois utilisateurs avec leurs rôles et **hachages de mots de passe de démonstration**. Il ne contient ni le secret local du client, ni les clés privées de signature, ni le compte administrateur du realm `master`. **Ne pas réutiliser ces mots de passe de démonstration en production.**
+
+L'export a été effectué sans supprimer le volume Docker existant, avec Keycloak arrêté le temps de l'opération :
+
+```bash
+docker compose --env-file .env stop keycloak
+mkdir -p /tmp/opencode/tp5-export
+docker run --rm -v app_keycloak-data:/opt/keycloak/data \
+  -v /tmp/opencode/tp5-export:/export \
+  quay.io/keycloak/keycloak:26.8 \
+  export --realm ms-user-location --dir /export --users realm_file
+docker compose --env-file .env start keycloak
+```
+
+Le JSON brut dans `/tmp/opencode/tp5-export` est **confidentiel** : avant de placer le fichier dans `keycloak/`, les propriétés `secret` des clients et l'ensemble des composants `org.keycloak.keys.KeyProvider` (clés privées et secrets de signature) en ont été retirés. Keycloak en génère de nouveaux lors de l'import. Ne jamais versionner l'export brut.
+
+### Vérification de l'import
+
+Import du fichier livré dans un conteneur temporaire avec une base vierge, sans monter `app_keycloak-data` :
+
+```bash
+docker run --rm -d --name tp5-keycloak-import-check \
+  -p 127.0.0.1:8280:8080 \
+  -v "$PWD/keycloak:/opt/keycloak/data/import:ro" \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+  -e KC_BOOTSTRAP_ADMIN_PASSWORD=temporary-import-check-only \
+  -e KC_HOSTNAME=http://localhost:8280 \
+  quay.io/keycloak/keycloak:26.8 start-dev --import-realm
+# Après les vérifications :
+docker rm -f tp5-keycloak-import-check
+```
+
+Résultats observés : trois comptes (`alice`, `bob`, `charlie`), rôles de realm `user` et `admin`, client confidentiel `tp5-client` et URI de redirection attendue. Un **nouveau secret** de client est généré : il faut le récupérer dans l'instance importée avant de demander des jetons. Les trois comptes obtiennent un jeton (**200**) avec leur mot de passe de démonstration ; Bob et Charlie ont `user`, Alice a `user` et `admin`, et `preferred_username` correspond au compte.
+
+Test complémentaire avec un `location-service` temporaire configuré pour valider les jetons émis par l'instance importée : sans jeton **401** ; Bob interrogeant `?username=alice` **200** avec ses seules positions ; Bob consultant ou supprimant la position 1 d'Alice **403** ; Alice consultant toutes les positions **200** ; une création par Bob avec `"username":"alice"` **201**, enregistrée pour `bob` ; suppression par Alice de cette position temporaire **204**. Le conteneur Keycloak isolé et le service temporaire ont été supprimés ; la position créée pendant le test a été effacée. Le volume Keycloak original n'a pas été modifié.
